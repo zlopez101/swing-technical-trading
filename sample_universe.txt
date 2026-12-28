@@ -1,0 +1,27 @@
+# EXAMPLE fixed set for plumbing tests, not an unbiased historical universe.
+SPY
+AAPL
+AMD
+AMZN
+AVGO
+COIN
+CRWD
+DELL
+GLD
+GOOG
+INTC
+IWM
+LLY
+META
+MSFT
+MU
+NFLX
+NVDA
+ORCL
+PLTR
+QQQ
+SLV
+SMH
+TSLA
+UBER
+XOM
