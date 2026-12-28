@@ -17,10 +17,17 @@
   "fee_bps": 1,
   "borrow_annual": 0.05,
   "allow_shorts": false,
-  "climax_return": 0.50,
+  "climax_return": 0.5,
   "climax_extension": 0.15,
   "exit_ema": 21,
   "use_avwap": true,
   "use_market_filter": false,
-  "size_up_monthly": true
+  "size_up_monthly": true,
+  "trailing_mode": "none",
+  "trail_activate_r": 2.0,
+  "trail_distance_r": 3.0,
+  "regime_mode": "all",
+  "regime_band": 0.01,
+  "intraday_entry_minutes": 120,
+  "intraday_touch_tolerance": 0.005
 }

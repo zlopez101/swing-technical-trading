@@ -1,6 +1,73 @@
-# Luk Lab v0.2 — Alpaca edition
+# Luk Lab v0.3 — Alpaca research edition
 
 Educational research and supervised **paper trading only**. The adapter fixes the brokerage host to paper-api.alpaca.markets; there is no live-trading switch. Zero real money orders and zero brokerage calls were made during development.
+
+## v0.3 — investigate the 2022 pilot
+
+The four v0.3 changes are research/backtest features. Default config retains the v0.2 daily-open model, fixed stop, and all regimes so existing commands remain comparable. New outputs are additive.
+
+### 1. Run the same pilot with risk diagnostics
+
+```powershell
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v3_baseline
+Import-Csv out/v3_baseline/skip_summary.csv | Format-Table
+```
+
+- `skip_summary.csv`: original reason plus precise detail and count. Existing reason names remain compatible with earlier PowerShell groupings.
+- `risk_diagnostics.csv`: every sizing decision that reaches the risk calculation, including entry/stop, equity, gross room, free cash, risk per share, aggregate mark-to-stop risk, each independent whole-share limit, binding constraints, and outcome. Multiple equal binding constraints are separated by semicolons. A zero cap can mean remaining room is nonzero but insufficient for one share.
+- `skipped.csv`: extra details for invalid stops, entry gaps, risk and cash limits, missing/incomplete intraday data, and lack of confirmation. Stop diagnostics distinguish structural stop through entry, stop too wide, and minimum stop exceeding the ADR cap.
+- `equity.csv`: end-of-session mark-to-stop risk and market regime, in addition to original fields. No risk cap has been increased by default.
+
+### 2. Test trailing protective stops independently
+
+```powershell
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v3_daily_modes --compare-modes
+```
+
+The default comparison includes daily baseline, trailing only, directional regime filter only, and trailing plus directional filter. The comparison uses the provided config's risk, momentum, exit EMA, universe, and legacy market filter for all runs. Default trailing mode in this comparison is `r_multiple` (activate at 2 initial price-R, trail 3 price-R behind best favorable daily close, with a break-even price floor). Custom controls:
+
+```powershell
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v3_trailing --trailing-mode r_multiple --trail-activate-r 2 --trail-distance-r 3
+```
+
+Alternatively use `--trailing-mode breakeven` to ratchet once to entry price after activation. The stop never moves in the risk-increasing direction. Trailing is based on **completed session closes**, effective the next session; no intraday hindsight from using today's high to update a stop hit by today's low. Original stop and planned dollar risk are preserved in trade P&L/R accounting. Breakeven refers to entry **price**, not net breakeven after friction or gaps. A new trailing stop may be skipped if its proposed value is on the wrong side of the close.
+
+### 3. Download targeted 5-minute SIP bars
+
+Re-use the exact daily Alpaca CSV and its accompanying `.json` manifest, which record original source and SHA-256. No need to download five-minute history for the entire 2,000-symbol pilot.
+
+```powershell
+python intraday_data.py --daily data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out data/pilot_5min.csv
+```
+
+The downloader computes each session's previous-close candidates, over-fetching down to the 70th momentum percentile by default (configurable with `--momentum-floor`). Add `--shorts` to both download and backtest for simulated short candidates. Request paginated split-adjusted SIP 5-minute bars for only those symbol/session pairs. Alpaca keys must be set locally. It uses the exchange calendar, handles early closes, and requires exact, regular-session 5-minute grids: incomplete candidate sessions are reported and rejected, not imputed. A CSV and manifest record coverage and pin the daily dataset hash. Missing bars can arise from sparse trading as well as provider gaps; review coverage to avoid selection bias. No future test data is used to build a past signal.
+
+```powershell
+python luk_lab.py backtest --data data/pilot_research.csv --intraday data/pilot_5min.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v3_intraday --compare-modes
+Import-Csv out/v3_intraday/mode_comparison.csv | Format-Table mode,total_return,trades,win_rate,profit_factor,expectancy_r,missing_intraday
+```
+
+**Intraday entry hypothesis (not a documented Luk rule):** from the prior-day fixed support (closest qualifying EMA9/21 or AVWAP; climax short uses prior signal close), wait for a completed five-minute candle whose range touches within 0.5% of support. A subsequent completed candle must close beyond its predecessor's high (long) or low (short), be directionally colored, and reclaim the support/resistance. Enter at the **following bar's open** with normal slippage, within the first 120 minutes, subject to stop/ADR and gap checks. Structural stop is the observed extreme from touch through confirmation, with buffer. No reattempt after first trigger. No entry if no confirmation. New entrants and holdings with complete downloaded bars replay in timestamp order; exits from future bars cannot free capacity early. Daily low/high before an intraday entry cannot stop it out.
+
+**Hybrid simulation limitation:** candidate-targeted downloads don't guarantee full 5-minute history on every later holding day. For holdings without complete bars, the daily exit model remains in effect: known daily open for marking during entry decisions, opening gap or pending exit at open, daily range stop assessed after intraday replay. Held names with complete regular-session bars use their actual five-minute marks and stop replay. Daily feature values still come from the original provider daily bars, whose aggregation may differ from the regular-session minute bars. Fallback holding sessions, missing candidate data, and no-confirmation skips are reported. Do not treat a hybrid backtest as fully intraday-validated; compare coverage and consider additional holding-session data before drawing strong conclusions. Market fills, halts, spreads, borrow and intrabar gap/slippage remain modeled, not measured.
+
+The mode comparison with `--intraday` adds confirmed entry only, confirmed entry + trailing, confirmed entry + directional regime, and all three. It is exploratory and can take longer on a broad universe. Mode rows report missing intraday and no-confirmation counts; a daily mode can trade names with no complete minute data, so comparisons can mix execution changes and coverage effects.
+
+### 4. Separate market regimes
+
+Regime is determined from SPY's completed prior-session close relative to its 50-day EMA: above by >1% = bull, below by >1% = bear, within ±1% = neutral, warmup/missing = unknown. The band is configurable. Reports and trade entry tags use the previously known label, never use today's closing price to select today's entries.
+
+```powershell
+Import-Csv out/v3_baseline/regime_summary.csv | Format-Table
+Import-Csv out/v3_baseline/trade_regime_summary.csv | Format-Table
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v3_directional --regime directional
+```
+
+Available filters: `all`, `bull_only`, `bear_only`, `neutral_only`, `directional` (longs in bull, shorts in bear; no entries with unknown/neutral labels). The original `use_market_filter` remains independently supported for backward compatibility; leave it false to isolate the new filter. Market regime reports show daily P&L/exposure and trade P&L by entry regime. Compounded session returns group nonconsecutive sessions for attribution; they are not independent regime-filtered portfolio backtests.
+
+Regression: original v0.2 tests and v0.3 tests cover baseline arithmetic, individual caps, stop timing/ratchet, long/short confirmation, complete bar coverage, no pre-entry stops, same-bar post-entry stops and prior-day regime labels. The original synthetic regression matches the saved baseline equity, trades, and skip reason columns. These are engineering checks, not evidence of profitability. **No real historical 5-minute downloads or broker tests were performed here.** Run the new commands on your own machine. Paper order execution is unchanged; new trailing/5-minute logic is not deployed to the broker. For unbiased validation, treat the previously inspected 2022 run as development and set aside an untouched period.
+
+---
 
 ## 1. Sources and data architecture
 

@@ -20,7 +20,7 @@ from luk_lab import Config, features, load_csv, signals, stop_for, shares_for
 ACTIVE_STOP={"new","partially_filled"}
 TERMINAL={"filled","canceled","expired","rejected","replaced","done_for_day"}
 CANDIDATE_COLS=["date","symbol","side","setup","signal_close","structural_stop","reference_stop",
-                "stop_pct","adr","momentum","momentum_percentile","levels","score"]
+                "stop_pct","adr","momentum","momentum_percentile","levels","score","support_level","market_regime"]
 
 def num(v,name):
     x=float(v)
@@ -301,6 +301,8 @@ def run():
         meta=save_dataset(df,a.out,syms,start,end,a.feed,a.adjustment,a.universe_kind,calendar)
         print(json.dumps({k:v for k,v in meta.items() if k not in ("requested_symbols","missing_end_date_symbols","missing_symbols")},indent=2)); return
     c=read_config(a.config); out=Path(a.out); out.mkdir(parents=True,exist_ok=True)
+    if a.command=='paper' and c.trailing_mode!='none':
+        raise RuntimeError('v0.3 trailing stops are backtest-only; paper entry requires trailing_mode=none')
     if a.command=="scan":
         candidates,_,m=candidates_from_dataset(a.data,c,a.date)
         atomic_csv(candidates,out/"watchlist.csv")
