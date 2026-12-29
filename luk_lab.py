@@ -48,6 +48,13 @@ class Config:
     regime_band: float = .01
     intraday_entry_minutes: int = 120
     intraday_touch_tolerance: float = .005
+    # v0.4 research options, disabled by default to preserve v0.3.
+    portfolio_risk_mode: str = "mark_to_stop"  # mark_to_stop, entry_to_stop, dual
+    equity_risk_cap: float = .03  # additional mark-to-stop cap in dual mode only
+    relative_strength_mode: str = "off"  # off, aligned (2 of 3 horizons)
+    ranking_mode: str = "momentum"  # momentum, composite
+    contraction_mode: str = "off"  # off, range_ratio
+    contraction_threshold: float = .8
 
     def validate(self):
         if not (self.initial_equity > 0 and 0 < self.risk_fraction <= self.portfolio_risk_cap <= 1 and
@@ -59,9 +66,16 @@ class Config:
                 self.borrow_annual >= 0 and self.gap_limit >= 0 and self.min_price >= 0 and
                 self.min_dollar_volume >= 0 and self.ema_tolerance >= 0 and self.stop_buffer >= 0 and
                 self.trailing_mode in ("none","breakeven","r_multiple") and self.trail_activate_r>0 and self.trail_distance_r>0 and
-                self.regime_mode in ("all","bull_only","bear_only","neutral_only","directional") and 0<=self.regime_band<1 and
+                self.regime_mode in ("all","bull_only","bear_only","neutral_only","directional","non_bearish") and 0<=self.regime_band<1 and
                 15<=self.intraday_entry_minutes<=390 and self.intraday_entry_minutes%5==0 and
-                0<=self.intraday_touch_tolerance<=.1):
+                0<=self.intraday_touch_tolerance<=.1 and
+                self.portfolio_risk_mode in ("mark_to_stop","entry_to_stop","dual") and
+                0<self.equity_risk_cap<=1 and
+                (self.portfolio_risk_mode!="dual" or self.equity_risk_cap>=self.portfolio_risk_cap) and
+                self.relative_strength_mode in ("off","aligned") and
+                self.ranking_mode in ("momentum","composite") and
+                self.contraction_mode in ("off","range_ratio") and
+                0<self.contraction_threshold<=1):
             raise ValueError("Invalid risk, indicator, or execution configuration")
         return self
 
@@ -89,7 +103,19 @@ def load_csv(path: str | Path) -> pd.DataFrame:
         raise ValueError("Inconsistent OHLC ranges")
     return x.sort_values(['symbol','date']).reset_index(drop=True)
 
+RS_HORIZONS = (20,63,126)
+
+def needs_benchmark(c):
+    return (c.use_market_filter or c.regime_mode!="all" or
+            c.relative_strength_mode!="off" or c.ranking_mode=="composite")
+
 def features(x: pd.DataFrame, c: Config) -> pd.DataFrame:
+    # Aligned benchmark dates: require matching lookback endpoints, never fill
+    # a missing benchmark session or compare an IPO against a different horizon.
+    bench=x[x.symbol==c.benchmark].sort_values("date").set_index("date")
+    bench_dates=pd.Series(bench.index,index=bench.index)
+    bench_returns={n:bench.close/bench.close.shift(n) for n in RS_HORIZONS}
+    bench_starts={n:bench_dates.shift(n) for n in RS_HORIZONS}
     parts = []
     for _, g in x.groupby('symbol', sort=False):
         g = g.copy()
@@ -97,6 +123,12 @@ def features(x: pd.DataFrame, c: Config) -> pd.DataFrame:
             g[f'ema{n}'] = g.close.ewm(span=n, adjust=False, min_periods=n).mean()
         g['ema21_prev'] = g.ema21.shift(3)
         g['mom'] = g.close.pct_change(c.momentum_days)
+        for n in RS_HORIZONS:
+            relative=(g.close/g.close.shift(n))/g.date.map(bench_returns[n])-1
+            g[f'rs{n}']=relative.where(g.date.shift(n).eq(g.date.map(bench_starts[n])))
+        # Completed signal-day range included; comparison window does not overlap.
+        daily_range=(g.high-g.low)/g.open
+        g['contraction_ratio']=daily_range.rolling(5).mean()/daily_range.shift(5).rolling(20).mean().replace(0,np.nan)
         g['ret20_prev'] = g.close.pct_change(20).shift(1)
         g['extension_prev'] = (g.close/g.ema21-1).shift(1)
         g['prior_low'] = g.low.shift(1)
@@ -120,6 +152,8 @@ def features(x: pd.DataFrame, c: Config) -> pd.DataFrame:
         parts.append(g)
     z = pd.concat(parts, ignore_index=True)
     z['rank'] = z.mom.where(z.eligible).groupby(z.date).rank(pct=True, method='average')
+    relative_ranks=[z[f'rs{n}'].where(z.eligible).groupby(z.date).rank(pct=True,method='average') for n in RS_HORIZONS]
+    z['rs_rank']=(relative_ranks[0]+relative_ranks[1]+relative_ranks[2])/len(RS_HORIZONS)
     # Market condition from the same close, only used for subsequent open.
     trend = z[z.symbol==c.benchmark].set_index('date')
     z['market_bull'] = z.date.map((trend.close>trend.ema50) & trend.ema50.notna())
@@ -143,9 +177,32 @@ def stop_for(entry: float, structural: float, adr: float, side: int, c: Config):
 def allowed_regime(regime,side,c):
     if c.regime_mode=="all": return True
     if c.regime_mode=="directional": return regime==("bull" if side==1 else "bear")
+    if c.regime_mode=="non_bearish": return side==1 and regime in ("bull","neutral")
     return regime==c.regime_mode.removesuffix("_only")
 
-def signals(bar: pd.DataFrame, c: Config) -> list[dict]:
+def pullback_quality(r,side,stop_pct,c):
+    """Return score and first rejecting quality gate, using completed signal data.
+    Climax shorts bypass these trend-following hypotheses.
+    """
+    rs=[getattr(r,f"rs{n}",np.nan) for n in RS_HORIZONS]
+    rs_rank=getattr(r,"rs_rank",np.nan)
+    ratio=getattr(r,"contraction_ratio",np.nan)
+    momentum=float(r.rank if side==1 else 1-r.rank)
+    if c.relative_strength_mode=="aligned":
+        if not all(np.isfinite(rs)): return momentum,"rs_missing_history"
+        if sum(side*v>0 for v in rs)<2: return momentum,"rs_not_aligned"
+    if c.contraction_mode=="range_ratio":
+        if not np.isfinite(ratio): return momentum,"contraction_missing_history"
+        if ratio>c.contraction_threshold: return momentum,"contraction_above_threshold"
+    if c.ranking_mode=="composite":
+        # Missing history does not change membership in a ranking-only run.
+        relative=float(rs_rank if side==1 else 1-rs_rank) if np.isfinite(rs_rank) else .5
+        stop_cap=min(c.max_stop,c.adr_fraction*r.adr)
+        efficiency=max(0.,min(1.,1-stop_pct/stop_cap))
+        return .4*momentum+.4*relative+.2*efficiency,None
+    return momentum,None
+
+def signals(bar: pd.DataFrame, c: Config, audit=None) -> list[dict]:
     out = []
     for r in bar.itertuples(index=False):
         if not r.eligible or not (pd.notna(r.ema21_prev) and pd.notna(r.adr)):
@@ -165,12 +222,19 @@ def signals(bar: pd.DataFrame, c: Config) -> list[dict]:
         if not (long or short or climax): continue
         side = 1 if long else -1
         regime=getattr(r,"market_regime","unknown")
-        if not allowed_regime(regime,side,c): continue
+        if not allowed_regime(regime,side,c):
+            if audit is not None: audit.append(dict(date=r.date,symbol=r.symbol,reason="regime_filtered"))
+            continue
         setup = 'long_pullback' if long else ('climax_short' if climax else 'short_pullback')
         structural = r.low*(1-c.stop_buffer) if long else r.high*(1+c.stop_buffer)
         stop = stop_for(r.close,structural,r.adr,side,c)
         if stop is None: continue
         score = (r.rank if long else 1-r.rank) if not climax else 1+min(r.ret20_prev,5)
+        if not climax:
+            score,rejection=pullback_quality(r,side,abs(stop/r.close-1),c)
+            if rejection is not None:
+                if audit is not None: audit.append(dict(date=r.date,symbol=r.symbol,reason=rejection))
+                continue
         matched = long_levels if long else short_levels
         matched_values=[float(v) for n,v in levels if n in matched]
         # Prior-close fixed support/resistance, never tomorrow's daily EMA.
@@ -178,7 +242,9 @@ def signals(bar: pd.DataFrame, c: Config) -> list[dict]:
         out.append(dict(date=r.date,symbol=r.symbol,side=side,setup=setup,signal_close=r.close,structural_stop=structural,
                         reference_stop=stop,stop_pct=abs(stop/r.close-1),adr=r.adr,momentum=r.mom,
                         momentum_percentile=r.rank,levels=';'.join(long_levels if long else short_levels),
-                        score=score,support_level=support,market_regime=regime))
+                        score=score,support_level=support,market_regime=regime,
+                        **{f"rs{n}":getattr(r,f"rs{n}",np.nan) for n in RS_HORIZONS},
+                        rs_rank=getattr(r,"rs_rank",np.nan),contraction_ratio=getattr(r,"contraction_ratio",np.nan)))
     return sorted(out,key=lambda a:(-a['score'],a['symbol']))
 
 def fill(price, side, c):
@@ -211,6 +277,21 @@ class Position:
     trail_updates: int = 0
     regime: str = "unknown"
     entry_timestamp: str | None = None
+    signal_score: float = np.nan
+    signal_rs20: float = np.nan
+    signal_rs63: float = np.nan
+    signal_rs126: float = np.nan
+    signal_contraction_ratio: float = np.nan
+
+def portfolio_risks(positions,prices):
+    """Price-only distance to active stops, no netting; gaps/costs can exceed it."""
+    mark=entry=giveback=0.
+    for s,p in positions.items():
+        mark_risk=p.qty*max(0,p.side*(prices.get(s,p.last)-p.stop))
+        entry_risk=p.qty*max(0,p.side*(p.entry-p.stop))
+        mark+=mark_risk; entry+=entry_risk
+        giveback+=max(0.,mark_risk-entry_risk)
+    return mark,entry,giveback
 
 def update_trailing(p,close,c):
     """Ratchet only at session close; new stop is effective next session."""
@@ -239,14 +320,21 @@ def stop_diagnostic(entry,structural,adr,side,c):
     else: detail="valid_stop"
     return {"structural_stop":structural,"raw_stop_pct":distance,"stop_pct_cap":cap,"detail":detail}
 
-def risk_decision(c,equity,sizing_equity,entry,stop,side,gross,existing_risk,cash,short_proceeds):
-    """Same baseline sizing arithmetic, plus exact independent share caps."""
+def risk_decision(c,equity,sizing_equity,entry,stop,side,gross,existing_risk,cash,short_proceeds,
+                  *,existing_entry_risk=None,existing_giveback_risk=None):
+    """Keep the original mark cap; entry/dual alternatives cap remaining capital risk."""
+    if existing_entry_risk is None:
+        if c.portfolio_risk_mode!="mark_to_stop": raise ValueError("Entry risk required for alternative modes")
+        existing_entry_risk=existing_risk
+    primary_risk=existing_risk if c.portfolio_risk_mode=="mark_to_stop" else existing_entry_risk
     exit_est=fill(stop,-side,c)
     per_share=abs(entry-exit_est)+(entry+exit_est)*c.fee_bps/10000
     trade_budget=sizing_equity*c.risk_fraction
     portfolio_cap=equity*c.portfolio_risk_cap
-    portfolio_room=portfolio_cap-existing_risk
-    budget=max(0,min(trade_budget,portfolio_room))
+    portfolio_room=portfolio_cap-primary_risk
+    mark_room=equity*c.equity_risk_cap-existing_risk
+    budget=max(0,min(trade_budget,portfolio_room,mark_room) if c.portfolio_risk_mode=="dual"
+               else min(trade_budget,portfolio_room))
     gross_room=max(0,equity*c.gross_cap-gross)
     free_cash=cash-short_proceeds
     caps={
@@ -255,12 +343,19 @@ def risk_decision(c,equity,sizing_equity,entry,stop,side,gross,existing_risk,cas
         "position_notional":max(0,math.floor(sizing_equity*c.position_cap/entry)),
         "gross_exposure":max(0,math.floor(gross_room/entry))
     }
+    if c.portfolio_risk_mode=="dual":
+        caps["equity_risk"]=max(0,math.floor(mark_room/per_share)) if per_share>0 else 0
     if side>0: caps["free_cash"]=max(0,math.floor(free_cash/(entry*(1+c.fee_bps/10000))))
     qty=shares_for(sizing_equity,entry,stop,budget,gross_room,c)
     if side>0: qty=min(qty,caps["free_cash"])
     binding=";".join(k for k,v in caps.items() if v==min(caps.values()))
     return qty,dict(equity=equity,sizing_equity=sizing_equity,entry=entry,stop=stop,side=side,
         gross_exposure=gross,gross_room=gross_room,existing_mark_to_stop_risk=existing_risk,
+        existing_entry_to_stop_risk=existing_entry_risk,
+        existing_unrealized_giveback_risk=existing_giveback_risk,
+        portfolio_risk_mode=c.portfolio_risk_mode,primary_portfolio_risk=primary_risk,
+        equity_risk_cap_dollars=equity*c.equity_risk_cap if c.portfolio_risk_mode=="dual" else None,
+        remaining_equity_risk=mark_room if c.portfolio_risk_mode=="dual" else None,
         portfolio_risk_cap_dollars=portfolio_cap,remaining_portfolio_risk=portfolio_room,
         per_trade_risk_budget=trade_budget,risk_budget=budget,free_cash=free_cash,
         risk_per_share=per_share,shares=qty,limiting_constraints=binding,
@@ -299,7 +394,7 @@ def confirmation(a,g,c,opening):
                     "support_level":support}
     return None
 
-def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnostics=None):
+def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnostics=None,signal_audit=None):
     dates=sorted(z.date.unique())
     if start: dates=[d for d in dates if d>=pd.Timestamp(start)]
     if end: dates=[d for d in dates if d<=pd.Timestamp(end)]
@@ -327,7 +422,9 @@ def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnosti
              r_multiple=pnl/p.risk,reason=reason,borrow=p.borrow,
              initial_stop=p.initial_stop if p.initial_stop is not None else p.stop,
              trailing_updates=p.trail_updates,entry_regime=p.regime,
-             entry_timestamp=p.entry_timestamp,exit_timestamp=str(ts) if ts is not None else None))
+             entry_timestamp=p.entry_timestamp,exit_timestamp=str(ts) if ts is not None else None,
+             signal_score=p.signal_score,signal_rs20=p.signal_rs20,signal_rs63=p.signal_rs63,
+             signal_rs126=p.signal_rs126,signal_contraction_ratio=p.signal_contraction_ratio))
     prev_day=None; benchmark_start=None; month_base=c.initial_equity
     for day in dates:
         day=pd.Timestamp(day); b=bydate[day]; op=b.open.to_dict()
@@ -372,10 +469,11 @@ def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnosti
             eq=equity_at(prices)
             if eq<=0: skip(a,"insolvent"); return
             gross=sum(p.qty*prices.get(k,p.last) for k,p in pos.items())
-            existing_risk=sum(p.qty*max(0,p.side*(prices.get(k,p.last)-p.stop)) for k,p in pos.items())
+            existing_risk,entry_risk,giveback=portfolio_risks(pos,prices)
             sizing_equity=min(eq,month_base) if c.size_up_monthly else eq
             short_proceeds=sum(p.qty*p.entry for p in pos.values() if p.side<0)
-            qty,diag=risk_decision(c,eq,sizing_equity,entry,stop,side,gross,existing_risk,cash,short_proceeds)
+            qty,diag=risk_decision(c,eq,sizing_equity,entry,stop,side,gross,existing_risk,cash,short_proceeds,
+                                   existing_entry_risk=entry_risk,existing_giveback_risk=giveback)
             if diagnostics is not None: diagnostics.append(dict(date=day,symbol=s,setup=a["setup"],timestamp=str(ts) if ts is not None else None,
                                         signal_regime=a.get("market_regime",known_regime),outcome="filled" if qty else "rejected",**diag))
             if qty<1:
@@ -384,7 +482,10 @@ def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnosti
             cash-=side*qty*entry+fee
             pos[s]=Position(s,side,qty,entry,stop,day,a["setup"],risk,fee,entry,
                             initial_stop=stop,best_close=entry,regime=a.get("market_regime",known_regime),
-                            entry_timestamp=str(ts) if ts is not None else None)
+                            entry_timestamp=str(ts) if ts is not None else None,
+                            signal_score=a.get("score",np.nan),signal_rs20=a.get("rs20",np.nan),
+                            signal_rs63=a.get("rs63",np.nan),signal_rs126=a.get("rs126",np.nan),
+                            signal_contraction_ratio=a.get("contraction_ratio",np.nan))
         if intraday is None:
             # Baseline daily next-open ordering and arithmetic.
             for a in pending:
@@ -447,18 +548,21 @@ def backtest(z:pd.DataFrame,c:Config,start=None,end=None,intraday=None,diagnosti
         for s,data in regular.items(): cl[s]=float(data.iloc[-1].close)
         if day==pd.Timestamp(dates[-1]):
             for s in list(pos): close(s,float(cl[s]),day,"end_of_test")
-        else: pending=signals(b,c)
+        else: pending=signals(b,c,audit=signal_audit) if signal_audit is not None else signals(b,c)
         eq=equity_at(cl); bench_eq=np.nan
+        mark_risk,entry_risk,giveback=portfolio_risks(pos,cl)
         if c.benchmark in b.index:
             if benchmark_start is None: benchmark_start=float(b.loc[c.benchmark,"open"])
             bench_eq=c.initial_equity*float(b.loc[c.benchmark,"close"])/benchmark_start
         curve.append(dict(date=day,equity=eq,cash=cash,positions=len(pos),gross=sum(p.qty*p.last for p in pos.values()),
                           benchmark_equity=bench_eq,market_regime=known_regime,
-                          mark_to_stop_risk=sum(p.qty*max(0,p.side*(p.last-p.stop)) for p in pos.values()),
+                          mark_to_stop_risk=mark_risk,entry_to_stop_risk=entry_risk,
+                          unrealized_giveback_risk=giveback,
                           intraday_daily_fallback_held=fallback_held))
         known_regime=regimes.get(day,"unknown")
     trade_cols=["symbol","setup","side","entry_date","exit_date","shares","entry","exit","stop","risk","pnl","r_multiple","reason","borrow",
-                "initial_stop","trailing_updates","entry_regime","entry_timestamp","exit_timestamp"]
+                "initial_stop","trailing_updates","entry_regime","entry_timestamp","exit_timestamp",
+                "signal_score","signal_rs20","signal_rs63","signal_rs126","signal_contraction_ratio"]
     skip_cols=["date","symbol","setup","reason","detail","signal_regime"]
     skip_df=pd.DataFrame(skips)
     if skip_df.empty: skip_df=pd.DataFrame(columns=skip_cols)
@@ -523,7 +627,7 @@ def scan(z,c,date=None):
         if qty:
             out.append(dict(**a,indicative_entry=entry,indicative_stop=stop,indicative_shares=qty,
                             indicative_notional=qty*entry, max_risk_budget=c.initial_equity*c.risk_fraction))
-    columns=['date','symbol','side','setup','signal_close','structural_stop','reference_stop','stop_pct','adr','momentum','momentum_percentile','levels','score','support_level','market_regime','indicative_entry','indicative_stop','indicative_shares','indicative_notional','max_risk_budget']
+    columns=['date','symbol','side','setup','signal_close','structural_stop','reference_stop','stop_pct','adr','momentum','momentum_percentile','levels','score','support_level','market_regime','rs20','rs63','rs126','rs_rank','contraction_ratio','indicative_entry','indicative_stop','indicative_shares','indicative_notional','max_risk_budget']
     return pd.DataFrame(out,columns=columns)
 
 def synthetic(path):
@@ -545,6 +649,72 @@ def synthetic(path):
             rows.append((d,name,o,h,l,price,int(rng.integers(800000,4000000))))
     pd.DataFrame(rows,columns=['date','symbol','open','high','low','close','volume']).to_csv(path,index=False)
 
+def v4_variants(c):
+    """Prespecified one-factor tests plus a few explicitly combined hypotheses."""
+    from dataclasses import replace
+    base=replace(c,trailing_mode="none",regime_mode="all",portfolio_risk_mode="mark_to_stop",
+                 relative_strength_mode="off",ranking_mode="momentum",contraction_mode="off")
+    specs=[
+        ("daily_baseline",{}),
+        ("bull_only",dict(regime_mode="bull_only")),
+        ("neutral_only",dict(regime_mode="neutral_only")),
+        ("bear_only",dict(regime_mode="bear_only")),
+        ("non_bearish",dict(regime_mode="non_bearish")),
+        ("entry_risk",dict(portfolio_risk_mode="entry_to_stop")),
+        ("dual_risk",dict(portfolio_risk_mode="dual")),
+        ("relative_strength",dict(relative_strength_mode="aligned")),
+        ("composite_rank",dict(ranking_mode="composite")),
+        ("contraction",dict(contraction_mode="range_ratio")),
+        ("bull_entry_risk",dict(regime_mode="bull_only",portfolio_risk_mode="entry_to_stop")),
+        ("non_bearish_entry_risk",dict(regime_mode="non_bearish",portfolio_risk_mode="entry_to_stop")),
+        ("combined",dict(regime_mode="non_bearish",portfolio_risk_mode="entry_to_stop",
+                         relative_strength_mode="aligned",ranking_mode="composite",contraction_mode="range_ratio")),
+    ]
+    return [(name,replace(base,**kwargs).validate()) for name,kwargs in specs]
+
+
+def write_backtest_reports(out,c,curve,trades,skips,diagnostics,signal_audit,intraday,data_type):
+    from research_stats import trade_contributions,block_bootstrap
+    out=Path(out); out.mkdir(parents=True,exist_ok=True)
+    (out/'config_used.json').write_text(json.dumps(asdict(c),indent=2))
+    regime_days,regime_trades=regime_reports(curve,trades,c)
+    summary=skips.groupby(['reason','detail'],dropna=False).size().reset_index(name='count').sort_values('count',ascending=False)
+    risk_df=pd.DataFrame(diagnostics) if diagnostics else pd.DataFrame(columns=['date','symbol','setup','outcome','limiting_constraints'])
+    audit_df=pd.DataFrame(signal_audit,columns=['date','symbol','reason'])
+    audit_summary=audit_df.groupby("reason").size().reset_index(name="count")
+    contributions,concentration=trade_contributions(trades,c.initial_equity)
+    for name,df in [('equity',curve),('trades',trades),('skipped',skips),('risk_diagnostics',risk_df),
+                    ('skip_summary',summary),('regime_summary',regime_days),('trade_regime_summary',regime_trades),
+                    ('signal_filtered',audit_df),('signal_filter_summary',audit_summary),
+                    ('trade_contribution',contributions)]:
+        df.to_csv(out/f'{name}.csv',index=False)
+    m=metrics(curve,trades,c)
+    m['data_type']=data_type
+    m['start_date']=str(curve.date.iloc[0].date()); m['end_date']=str(curve.date.iloc[-1].date())
+    m['skipped_signals']=len(skips)
+    m['entry_model']="five_minute_confirmation" if intraday is not None else "daily_open"
+    m['trailing_mode']=c.trailing_mode
+    m['regime_mode']=c.regime_mode
+    m['same_day_stops']=int(((trades.entry_date==trades.exit_date)&trades.reason.str.contains('stop')).sum())
+    m['missing_intraday_candidates']=int((skips.reason=='missing_intraday_data').sum())
+    m['no_intraday_confirmation']=int((skips.reason=='no_intraday_confirmation').sum())
+    m['intraday_daily_fallback_position_sessions']=int(curve.intraday_daily_fallback_held.sum())
+    m['average_gross_exposure']=float((curve.gross/curve.equity.replace(0,np.nan)).mean()) if curve.equity.ne(0).any() else None
+    m.update(portfolio_risk_mode=c.portfolio_risk_mode,equity_risk_cap=c.equity_risk_cap,
+             relative_strength_mode=c.relative_strength_mode,ranking_mode=c.ranking_mode,
+             contraction_mode=c.contraction_mode,contraction_threshold=c.contraction_threshold,
+             signal_filtered=len(audit_df),
+             max_mark_to_stop_risk_fraction=float((curve.mark_to_stop_risk/curve.equity.replace(0,np.nan)).max()) if curve.equity.ne(0).any() else None,
+             max_entry_to_stop_risk_fraction=float((curve.entry_to_stop_risk/curve.equity.replace(0,np.nan)).max()) if curve.equity.ne(0).any() else None,
+             max_unrealized_giveback_dollars=float(curve.unrealized_giveback_risk.max()),
+             aggregate_risk_rejections=int(((skips.reason=="risk_or_cash_limit")&skips.detail.str.contains("aggregate_risk",na=False)).sum()),
+             equity_risk_rejections=int(((skips.reason=="risk_or_cash_limit")&skips.detail.str.contains("equity_risk",na=False)).sum()))
+    m.update(concentration)
+    m.update(block_bootstrap(curve,trades,c.initial_equity))
+    (out/'metrics.json').write_text(json.dumps(m,indent=2,allow_nan=False))
+    return m
+
+
 def run():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('command',choices=['backtest','scan','demo'])
@@ -558,15 +728,29 @@ def run():
     p.add_argument('--trailing-mode',choices=['none','breakeven','r_multiple'])
     p.add_argument('--trail-activate-r',type=float)
     p.add_argument('--trail-distance-r',type=float)
-    p.add_argument('--regime',choices=['all','bull_only','bear_only','neutral_only','directional'])
+    p.add_argument('--regime',choices=['all','bull_only','bear_only','neutral_only','directional','non_bearish'])
     p.add_argument('--compare-modes',action='store_true',help='Compare baseline, daily trailing, directional filters, and intraday modes if supplied')
+    p.add_argument('--portfolio-risk-mode',choices=['mark_to_stop','entry_to_stop','dual'])
+    p.add_argument('--equity-risk-cap',type=float,help='Additional mark-to-stop cap in dual mode only')
+    p.add_argument('--relative-strength',choices=['off','aligned'])
+    p.add_argument('--ranking',choices=['momentum','composite'])
+    p.add_argument('--contraction',choices=['off','range_ratio'])
+    p.add_argument('--contraction-threshold',type=float)
+    p.add_argument('--compare-v4',action='store_true',help='Run the prespecified daily v4 comparisons with detailed per-mode reports')
     a=p.parse_args()
     vals=json.loads(Path(a.config).read_text()) if a.config else {}
     if a.shorts: vals['allow_shorts']=True
     for key,value in [('trailing_mode',a.trailing_mode),('trail_activate_r',a.trail_activate_r),
-                      ('trail_distance_r',a.trail_distance_r),('regime_mode',a.regime)]:
+                      ('trail_distance_r',a.trail_distance_r),('regime_mode',a.regime),
+                      ('portfolio_risk_mode',a.portfolio_risk_mode),('equity_risk_cap',a.equity_risk_cap),
+                      ('relative_strength_mode',a.relative_strength),('ranking_mode',a.ranking),
+                      ('contraction_mode',a.contraction),('contraction_threshold',a.contraction_threshold)]:
         if value is not None: vals[key]=value
-    if (a.intraday or a.compare_modes) and a.command!='backtest': p.error('Intraday and mode comparisons are backtest-only')
+    if (a.intraday or a.compare_modes or a.compare_v4) and a.command!='backtest': p.error('Intraday and mode comparisons are backtest-only')
+    if a.compare_v4 and (a.intraday or a.compare_modes or a.grid or vals.get("use_market_filter") or vals.get("allow_shorts")):
+        p.error('--compare-v4 is a daily long-only experiment; do not combine with --intraday, --compare-modes, --grid, shorts or legacy market filter')
+    if a.intraday and (vals.get("relative_strength_mode","off")!="off" or vals.get("ranking_mode","momentum")!="momentum" or vals.get("contraction_mode","off")!="off"):
+        p.error('v4 candidate quality experiments are daily-only; existing intraday coverage was not designed for these experiments')
     c=Config(**vals).validate()
     out=Path(a.out); out.mkdir(parents=True,exist_ok=True)
     if a.command=='demo':
@@ -574,7 +758,7 @@ def run():
         print('SYNTHETIC DATA ONLY — these are not actual investment results.')
     x=load_csv(a.data)
     z=features(x,c)
-    if (c.use_market_filter or c.regime_mode!='all' or a.compare_modes) and c.benchmark not in set(z.symbol):
+    if (needs_benchmark(c) or a.compare_modes or a.compare_v4) and c.benchmark not in set(z.symbol):
         raise ValueError('Market filter and regime comparisons require benchmark bars')
     intraday=None
     if a.intraday:
@@ -584,28 +768,24 @@ def run():
     if a.command=='scan':
         s=scan(z,c,a.date); s.to_csv(out/'watchlist.csv',index=False)
         print(s.to_string(index=False)); return
-    diagnostics=[]
-    curve,trades,skips=backtest(z,c,a.start,a.end,intraday=intraday,diagnostics=diagnostics)
-    regime_days,regime_trades=regime_reports(curve,trades,c)
-    summary=skips.groupby(['reason','detail'],dropna=False).size().reset_index(name='count').sort_values('count',ascending=False)
-    risk_df=pd.DataFrame(diagnostics) if diagnostics else pd.DataFrame(columns=['date','symbol','setup','outcome','limiting_constraints'])
-    for name,df in [('equity',curve),('trades',trades),('skipped',skips),('risk_diagnostics',risk_df),
-                    ('skip_summary',summary),('regime_summary',regime_days),('trade_regime_summary',regime_trades)]:
-        df.to_csv(out/f'{name}.csv',index=False)
-    m=metrics(curve,trades,c)
-    m['data_type']='synthetic' if a.command=='demo' or Path(a.data).name.startswith('SYNTHETIC_') else 'user_supplied_unverified'
-    m['start_date']=str(curve.date.iloc[0].date()); m['end_date']=str(curve.date.iloc[-1].date())
-    m['skipped_signals']=len(skips)
-    m['entry_model']='five_minute_confirmation' if intraday is not None else 'daily_open'
-    m['trailing_mode']=c.trailing_mode
-    m['regime_mode']=c.regime_mode
-    m['same_day_stops']=int(((trades.entry_date==trades.exit_date)&trades.reason.str.contains('stop')).sum())
-    m['missing_intraday_candidates']=int((skips.reason=='missing_intraday_data').sum())
-    m['no_intraday_confirmation']=int((skips.reason=='no_intraday_confirmation').sum())
-    m['intraday_daily_fallback_position_sessions']=int(curve.intraday_daily_fallback_held.sum())
-    m['average_gross_exposure']=float((curve.gross/curve.equity.replace(0,np.nan)).mean()) if curve.equity.ne(0).any() else None
-    (out/'metrics.json').write_text(json.dumps(m,indent=2,allow_nan=False))
-    print(json.dumps(m,indent=2))
+    diagnostics=[]; signal_audit=[]
+    curve,trades,skips=backtest(z,c,a.start,a.end,intraday=intraday,diagnostics=diagnostics,signal_audit=signal_audit)
+    data_type='synthetic' if a.command=='demo' or Path(a.data).name.startswith('SYNTHETIC_') else 'user_supplied_unverified'
+    m=write_backtest_reports(out,c,curve,trades,skips,diagnostics,signal_audit,intraday,data_type)
+    print(json.dumps(m,indent=2),flush=True)
+    if a.compare_v4:
+        rows=[]
+        variants=v4_variants(c)
+        for i,(name,cc) in enumerate(variants,1):
+            print(f"v4 {i}/{len(variants)}: {name}",flush=True)
+            if cc==c:
+                e,t,sk,di,sa=curve,trades,skips,diagnostics,signal_audit
+            else:
+                di=[]; sa=[]
+                e,t,sk=backtest(z,cc,a.start,a.end,diagnostics=di,signal_audit=sa)
+            report=write_backtest_reports(out/"v4_modes"/name,cc,e,t,sk,di,sa,None,data_type)
+            rows.append(dict(mode=name,**report))
+        pd.DataFrame(rows).to_csv(out/"v4_comparison.csv",index=False)
     if a.grid:
         from dataclasses import replace
         all_metrics=[]

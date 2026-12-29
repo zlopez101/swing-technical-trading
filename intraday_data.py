@@ -125,7 +125,8 @@ def main():
         raise RuntimeError("Daily dataset has missing entire exchange sessions; repair before intraday research.")
     c=Config(**json.loads(Path(a.config).read_text())).validate()
     cc=replace(c,momentum_quantile=min(a.momentum_floor,c.momentum_quantile),
-               allow_shorts=a.shorts or c.allow_shorts,use_market_filter=False,regime_mode="all").validate()
+               allow_shorts=a.shorts or c.allow_shorts,use_market_filter=False,regime_mode="all",
+               relative_strength_mode="off",ranking_mode="momentum",contraction_mode="off").validate()
     z=features(load_csv(a.daily),cc)
     pairs=candidate_pairs(z,cc,a.start,a.end)
     if not pairs: raise RuntimeError("No qualifying candidate sessions in period")

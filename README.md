@@ -1,6 +1,123 @@
-# Luk Lab v0.3 — Alpaca research edition
+# Luk Lab v0.4 — Alpaca research edition
 
 Educational research and supervised **paper trading only**. The adapter fixes the brokerage host to paper-api.alpaca.markets; there is no live-trading switch. Zero real money orders and zero brokerage calls were made during development.
+
+## v0.4 — fixed hypotheses from the 2022 pilot
+
+The v0.3 defaults remain in force: long-only, next daily open, 0.3% risk per trade,
+1.5% aggregate risk cap, 21 EMA exit, no trailing stop, all regimes, original momentum
+ranking. The following are **research experiments**, not verified rules of Martin Luk.
+No new paper order behavior is deployed. No API credentials or minute bars are needed
+for these daily experiments.
+
+### Run the prespecified comparison
+
+```powershell
+python -m unittest -v
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v4_pilot --compare-v4
+Import-Csv out/v4_pilot/v4_comparison.csv | Format-Table mode,total_return,trades,win_rate,profit_factor,expectancy_r,max_drawdown,aggregate_risk_rejections
+```
+
+The 13 fixed modes are baseline; bull-only, neutral-only, bear-only (long entries
+in bear sessions), and non-bearish; entry-risk and dual-risk; relative-strength,
+composite ranking, and contraction (one factor each); bull + entry-risk and
+non-bearish + entry-risk; and the full combined hypothesis (non-bearish + entry-risk
++ relative strength + composite ranking + contraction). The suite is long-only,
+daily, no trailing, and rejects enabling the legacy market filter. Each mode uses
+the provided config's unchanged per-trade risk, gross exposure, position count,
+position cap, momentum threshold, costs and exit EMA. The main report is the
+specified config; mode-level results and exact configs are under
+`out/v4_pilot/v4_modes/<mode>/`. The mode comparison evaluates three fixed
+horizons and one threshold, not an optimizer; it can take time for wide universes.
+The old `--compare-modes` remains available for v0.3 comparisons.
+
+### 1. Portfolio risk methods
+
+- `--portfolio-risk-mode mark_to_stop` (default): existing share quantity times
+  the positive side-adjusted current price-to-active-stop distance, summed without
+  netting. This retains the 1.5% equity-based cap.
+- `--portfolio-risk-mode entry_to_stop`: same 1.5% cap for remaining positive
+  entry-to-active-stop distance, without a mark-to-stop cap. It permits more
+  current equity giveback; it is not a risk-free increase in capacity.
+- `--portfolio-risk-mode dual --equity-risk-cap 0.03`: same 1.5% entry-risk cap
+  plus a separate 3% mark-to-stop cap. The 3% value is a prespecified exploratory
+  assumption (not a documented Luk rule).
+- Existing position risks are price-distance measures (not guarantees of fills);
+  new trade budgets still include modeled stop slippage and round-trip fees.
+  Per-position giveback = max(0, mark risk minus entry risk); it is the portion of
+  stop-distance risk attributable to open gains, not the full unrealized P&L.
+  Caps constrain **new entries**, not subsequent price drift; no forced reduction
+  is made when existing positions grow beyond a cap. Overnight gaps, borrow costs
+  and slippage may exceed any estimate. Gross, cash, per-position and per-trade
+  constraints remain in force. Risk reports include both risk measures, giveback,
+  and the binding caps; the equity report records closing risk exposure.
+
+### 2. Relative strength and ranking
+
+`--relative-strength aligned` requires the stock to outperform SPY on at least
+two of three completed 20-, 63- and 126-session relative price-return horizons
+(underperformance for a trend short). Relative return is
+(stock close / earlier stock close) / (SPY close / earlier SPY close) - 1.
+All three horizons must have matching benchmark and stock lookback dates; missing
+history is not imputed. Include SPY and at least 126 prior sessions of warmup.
+`--ranking composite` changes priority, not the momentum eligibility rule:
+40% directional momentum percentile, 40% directional mean percentile rank of
+the three relative returns among eligible symbols, 20% stop efficiency
+(1 - signal-stop distance / permitted ADR-limited stop distance).
+If relative rank is missing, that component is .5 (neutral) so ranking alone
+does not exclude newer names; alphabetical tie-breaking remains deterministic.
+These look backward only as of the signal close; entries still occur at the next
+open. Trend research filters/rank do not modify the separate climax-short setup.
+
+### 3. Volatility contraction and regimes
+
+`--contraction range_ratio --contraction-threshold 0.8` requires the mean
+(high-low)/open range of the last five completed sessions (including signal day)
+to be at most 80% of the mean range of the preceding 20 nonoverlapping sessions.
+This is a range-contraction proxy, not an earnings, catalyst, or volume filter.
+
+`--regime non_bearish` permits only new longs in bull or neutral regimes, rejects
+unknown regimes, and does not force exits when a regime changes. The previous
+bull/neutral/bear/directional/all controls remain. Standalone flags can be combined:
+
+```powershell
+python luk_lab.py backtest --data data/pilot_research.csv --config config.json --start 2022-01-01 --end 2022-12-31 --out out/v4_dual --portfolio-risk-mode dual --regime non_bearish
+```
+
+### 4. Diagnostics and limitations
+
+- `v4_comparison.csv`: comparable performance, exposure, risk-cap rejections,
+  winner concentration, and bootstrap ranges for each mode.
+- `trade_contribution.csv`: gross-profit share, contribution to return, and
+  return/profit factor with that trade's P&L removed. This is arithmetic, not a
+  new portfolio simulation; other trades and sizing would change.
+- `metrics.json`: top-one/top-three gross profit shares, performance without
+  the biggest winner, and deterministic 95% percentile bootstrap intervals
+  (2,000 resamples, 20-session circular blocks, seed 42). Resample session-level
+  returns and exit-day R sums/counts jointly by block to retain some temporal
+  and same-exit-day dependence. Blocks do not reproduce whole trades across
+  boundaries, selection or execution; intervals are exploratory, not future
+  return guarantees. No intervals for fewer than 40 sessions; empty exit
+  samples are omitted from expectancy intervals and the valid count is reported.
+- `signal_filtered.csv` and `signal_filter_summary.csv`: first recorded
+  regime/relative-strength/contraction gate rejection, separate from existing
+  next-open execution skips. The regime gate runs before the signal stop check;
+  filter counts are therefore not all otherwise-executable trades.
+- `trades.csv` stores signal ranking score, relative returns and contraction
+  ratio; `risk_diagnostics.csv` reports both risk measures and cap bindings.
+- Current universe selection still has survivorship bias, ETF/instrument
+  classification limitations, and incomplete historical membership. The 2022
+  pilot is an inspected development period. Do not select thresholds on the
+  future holdout. Freeze comparison modes and settings, extend identical pilot
+  symbols with at least 126 sessions of warmup, and run 2023–2025 once before
+  interpreting or adjusting the hypotheses. A broader current snapshot is a
+  robustness study, not a replacement for point-in-time data with delistings.
+
+The new risk, ranking and contraction settings are backtest-only (paper preview
+and submission explicitly reject them); v0.3 hybrid intraday remains available,
+but these candidate-quality experiments are daily-only. Nothing here places
+orders. These tests use synthetic data locally; actual pilot results must be
+generated from your existing Alpaca dataset.
 
 ## v0.3 — investigate the 2022 pilot
 

@@ -29,5 +29,11 @@
   "regime_mode": "all",
   "regime_band": 0.01,
   "intraday_entry_minutes": 120,
-  "intraday_touch_tolerance": 0.005
+  "intraday_touch_tolerance": 0.005,
+  "portfolio_risk_mode": "mark_to_stop",
+  "equity_risk_cap": 0.03,
+  "relative_strength_mode": "off",
+  "ranking_mode": "momentum",
+  "contraction_mode": "off",
+  "contraction_threshold": 0.8
 }
