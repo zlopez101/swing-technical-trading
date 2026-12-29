@@ -124,8 +124,13 @@ def features(x: pd.DataFrame, c: Config) -> pd.DataFrame:
         g['ema21_prev'] = g.ema21.shift(3)
         g['mom'] = g.close.pct_change(c.momentum_days)
         for n in RS_HORIZONS:
-            relative=(g.close/g.close.shift(n))/g.date.map(bench_returns[n])-1
-            g[f'rs{n}']=relative.where(g.date.shift(n).eq(g.date.map(bench_starts[n])))
+            if bench.empty:
+                # A benchmark-less baseline is supported. Recent pandas versions
+                # cannot map an empty datetime Series; unknown RS stays missing.
+                g[f'rs{n}']=np.nan
+            else:
+                relative=(g.close/g.close.shift(n))/g.date.map(bench_returns[n])-1
+                g[f'rs{n}']=relative.where(g.date.shift(n).eq(g.date.map(bench_starts[n])))
         # Completed signal-day range included; comparison window does not overlap.
         daily_range=(g.high-g.low)/g.open
         g['contraction_ratio']=daily_range.rolling(5).mean()/daily_range.shift(5).rolling(20).mean().replace(0,np.nan)
@@ -156,12 +161,17 @@ def features(x: pd.DataFrame, c: Config) -> pd.DataFrame:
     z['rs_rank']=(relative_ranks[0]+relative_ranks[1]+relative_ranks[2])/len(RS_HORIZONS)
     # Market condition from the same close, only used for subsequent open.
     trend = z[z.symbol==c.benchmark].set_index('date')
-    z['market_bull'] = z.date.map((trend.close>trend.ema50) & trend.ema50.notna())
-    z['market_bear'] = z.date.map((trend.close<trend.ema50) & trend.ema50.notna())
-    relative=trend.close/trend.ema50-1
-    labels=pd.Series(np.select([relative.isna(),relative>c.regime_band,relative< -c.regime_band],
-                      ['unknown','bull','bear'],default='neutral'),index=relative.index)
-    z['market_regime']=z.date.map(labels).fillna('unknown')
+    if trend.empty:
+        z['market_bull']=np.nan
+        z['market_bear']=np.nan
+        z['market_regime']='unknown'
+    else:
+        z['market_bull'] = z.date.map((trend.close>trend.ema50) & trend.ema50.notna())
+        z['market_bear'] = z.date.map((trend.close<trend.ema50) & trend.ema50.notna())
+        relative=trend.close/trend.ema50-1
+        labels=pd.Series(np.select([relative.isna(),relative>c.regime_band,relative< -c.regime_band],
+                          ['unknown','bull','bear'],default='neutral'),index=relative.index)
+        z['market_regime']=z.date.map(labels).fillna('unknown')
     return z.sort_values(['date','symbol']).reset_index(drop=True)
 
 def stop_for(entry: float, structural: float, adr: float, side: int, c: Config):

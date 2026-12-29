@@ -75,7 +75,20 @@ class TestEngine(unittest.TestCase):
                 p=30+j*(.1+i*.03)
                 rows.append((date,str(i),p,p*1.02,p*.98,p,2000000))
         x=pd.DataFrame(rows,columns=['date','symbol','open','high','low','close','volume'])
-        a=features(x,self.c)
+        # Simulate the empty-datetime mapping error reported on newer pandas
+        # even when the tests run on a version that permits the empty map.
+        original_map=pd.Series.map
+        def reject_empty_dates(series,mapper,*args,**kwargs):
+            if isinstance(mapper,pd.Series) and mapper.empty and pd.api.types.is_datetime64_any_dtype(mapper):
+                raise TypeError("Cannot cast DatetimeArray to dtype float64")
+            return original_map(series,mapper,*args,**kwargs)
+        with patch.object(pd.Series,"map",reject_empty_dates):
+            a=features(x,self.c)
+        # No benchmark is intentionally supplied. Baseline features must work
+        # across pandas versions, without silently inventing benchmark returns.
+        self.assertTrue(a[["rs20","rs63","rs126","rs_rank"]].isna().all().all())
+        self.assertTrue(a[["market_bull","market_bear"]].isna().all().all())
+        self.assertTrue(a.market_regime.eq("unknown").all())
         b=features(x[x.date<=d[100]],self.c)
         pd.testing.assert_frame_equal(a[a.date<=d[100]].reset_index(drop=True),b.reset_index(drop=True))
     def test_empty_trades(self):
