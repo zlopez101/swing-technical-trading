@@ -1,12 +1,15 @@
 import json
+import ssl
+import socket
+from urllib.error import URLError
 import tempfile
 import unittest
 from datetime import datetime,timezone,date,timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import pandas as pd
 
-from alpaca_adapter import Alpaca, DATA, NY, fetch_bars, historical_bounds, save_dataset, verify_dataset
+from alpaca_adapter import Alpaca, DATA, NY, tls_context, fetch_bars, historical_bounds, save_dataset, verify_dataset
 from alpaca_workflow import (audit_snapshot, candidates_from_dataset, cid_for, plan_orders,
                             quote_prices, submit_one)
 from luk_lab import Config
@@ -69,6 +72,34 @@ class DataTests(unittest.TestCase):
             self.assertAlmostEqual(anchors.iloc[0].avwap,anchors.iloc[0].bar_vwap)
             with self.assertRaisesRegex(RuntimeError,"exact signal session"):
                 candidates_from_dataset(path,Config(),dates[-2].date())
+    def test_tls_verifies_certificates_and_hostnames(self):
+        with patch.dict("os.environ",{},clear=True):
+            context=tls_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+        self.assertGreater(len(context.get_ca_certs()),0)
+
+    def test_tls_failure_is_diagnostic_and_not_retried(self):
+        a=Alpaca("dummy","dummy",pace_seconds=0)
+        a.opener=Mock()
+        a.opener.open.side_effect=URLError(ssl.SSLCertVerificationError("test"))
+        with self.assertRaisesRegex(RuntimeError,"TLS certificate verification failed"):
+            a.calendar("2022-01-01","2022-12-31")
+        self.assertEqual(a.opener.open.call_count,1)
+
+    def test_dns_read_retries_and_mutation_does_not(self):
+        a=Alpaca("dummy","dummy",pace_seconds=0)
+        a.opener=Mock()
+        a.opener.open.side_effect=URLError(socket.gaierror("test"))
+        with patch("alpaca_adapter.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError,"DNS resolution failed"):
+                a.calendar("2022-01-01","2022-12-31")
+            self.assertEqual(a.opener.open.call_count,5)
+            a.opener.reset_mock()
+            with self.assertRaisesRegex(RuntimeError,"do not retry order submission"):
+                a.paper("/v2/orders",body={},method="POST")
+            self.assertEqual(a.opener.open.call_count,1)
+
     def test_no_live_or_data_mutations(self):
         a=Alpaca("dummy","dummy")
         with self.assertRaises(ValueError):

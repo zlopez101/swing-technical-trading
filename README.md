@@ -2,6 +2,17 @@
 
 Educational research and supervised **paper trading only**. The adapter fixes the brokerage host to paper-api.alpaca.markets; there is no live-trading switch. Zero real money orders and zero brokerage calls were made during development.
 
+## macOS HTTPS troubleshooting
+
+After pulling updates run `python -m pip install -r requirements.txt` in the active
+virtual environment. The Alpaca adapter uses verified HTTPS with the default
+trust store supplemented by certifi's certificate bundle. Explicit
+`SSL_CERT_FILE` or `SSL_CERT_DIR` settings are respected instead; check that
+they refer to valid CA certificates if connection errors persist. The adapter
+now distinguishes certificate, TLS, DNS, timeout and connection failures
+without logging credentials or raw proxy messages. It never disables TLS
+verification or retries order submissions automatically.
+
 ## v0.4 — fixed hypotheses from the 2022 pilot
 
 The v0.3 defaults remain in force: long-only, next daily open, 0.3% risk per trade,

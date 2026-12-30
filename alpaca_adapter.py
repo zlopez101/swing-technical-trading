@@ -7,14 +7,17 @@ import hashlib
 import json
 import os
 import re
+import socket
+import ssl
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
 import pandas as pd
+import certifi
 
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
@@ -62,6 +65,32 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
         return None
 
+def tls_context():
+    """Use verified HTTPS and supplement the default trust store on fresh Python installs.
+
+    Respect explicitly configured CA file/directory (e.g. managed workstations).
+    Never disable certificate or hostname checks.
+    """
+    context=ssl.create_default_context()
+    if not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+def network_failure_reason(error):
+    # Only fixed diagnostic labels; raw proxy messages can contain sensitive URLs.
+    reason=error.reason if isinstance(error,URLError) else error
+    if isinstance(reason,ssl.SSLCertVerificationError):
+        return "TLS certificate verification failed; inspect SSL_CERT_FILE/SSL_CERT_DIR and CA certificates"
+    if isinstance(reason,ssl.SSLError):
+        return "TLS handshake failed"
+    if isinstance(reason,socket.gaierror):
+        return "DNS resolution failed"
+    if isinstance(reason,TimeoutError):
+        return "connection timed out"
+    if isinstance(reason,ConnectionError):
+        return "connection refused, closed or reset"
+    return "connection failed ("+type(reason).__name__+")"
+
 class Alpaca:
     def __init__(self,key=None,secret=None,pace_seconds=.36,timeout=30):
         self.key=key or os.environ.get("APCA_API_KEY_ID")
@@ -69,7 +98,7 @@ class Alpaca:
         if not self.key or not self.secret:
             raise RuntimeError("Set APCA_API_KEY_ID and APCA_API_SECRET_KEY locally using your Alpaca paper keys.")
         self.pace=pace_seconds; self.timeout=timeout; self.last=0.
-        self.opener=build_opener(NoRedirect())
+        self.opener=build_opener(NoRedirect(),HTTPSHandler(context=tls_context()))
 
     def _request(self,base,path,params=None,body=None,method="GET",not_found=False):
         if base not in (PAPER,DATA) or not path.startswith("/v2/"):
@@ -99,10 +128,13 @@ class Alpaca:
                     continue
                 msg="Check paper credentials and feed entitlement" if e.code in (401,403) else "Check request/account status in Alpaca dashboard"
                 raise ApiError(e.code,path,msg) from None
-            except (URLError,TimeoutError) as e:
-                if method=="GET" and attempt<4:
+            except (URLError,TimeoutError,ssl.SSLError,ConnectionError,socket.gaierror) as e:
+                cause=e.reason if isinstance(e,URLError) else e
+                # A certificate trust failure will not resolve by retrying.
+                if method=="GET" and attempt<4 and not isinstance(cause,ssl.SSLCertVerificationError):
                     time.sleep(2**attempt); continue
-                raise RuntimeError(f"Network failure for {path}; do not retry order submission blindly.") from None
+                hint="" if method=="GET" else "; do not retry order submission blindly."
+                raise RuntimeError(f"Network failure for {path}: {network_failure_reason(e)}{hint}") from None
         raise RuntimeError("Read retries exhausted")
 
     def paper(self,path,params=None,body=None,method="GET",not_found=False):
